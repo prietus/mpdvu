@@ -95,6 +95,19 @@ mpdvu-bands 1 <sequence> <level> <level> ...
 16 kHz; each from 0 to 1 on a scale of decibels (-54 dB to -6 dB), ready to
 be drawn as bars. The spectrum is only worked out while somebody asks for it.
 
+A client that adds `scope` (`mpdvu 1 subscribe scope`, or `bands scope` for
+both) also receives the stereo image:
+
+```
+mpdvu-scope 1 <sequence> <correlation> <left> <right> <left> <right> ...
+```
+
+The correlation says how alike the two channels are: 1 when they are the same
+(mono), around 0 when they have nothing to do with each other, -1 when one is
+the other upside down. After it come 64 frames of the audio, taken at even
+steps, linear, from -1 to 1: drawn left against right they make a goniometer.
+Like the spectrum, it is only worked out while somebody asks for it.
+
 To try it by hand:
 
 ```sh

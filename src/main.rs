@@ -14,6 +14,11 @@
 //!   `mpdvu-bands 1 <sequence> <level> <level> ...`: how loud each band of
 //!   frequencies is, low notes first, from 0 to 1 on a scale of decibels,
 //!   ready to be drawn as the bars of a spectrum.
+//! - a client that asks with `scope` too (`mpdvu 1 subscribe bands scope`)
+//!   also receives `mpdvu-scope 1 <sequence> <correlation> <left> <right> ...`:
+//!   how alike the two channels are, from -1 to 1, and some frames of the
+//!   audio, linear, from -1 to 1, to be drawn left against right as a
+//!   goniometer.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -194,6 +199,36 @@ fn levels(format: &Format, block: &[u8]) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// Frames of the block a message of the stereo image carries.
+const POINTS: usize = 64;
+
+/// The stereo image of a block: how alike its two channels are, from -1
+/// (opposite) through 0 (nothing to do with each other) to 1 (the same), and
+/// some of its frames, left and right, taken at even steps, to be drawn one
+/// against the other. With one channel the right is the left.
+fn scope(format: &Format, block: &[u8]) -> (f32, Vec<(f32, f32)>) {
+    let width = format.bytes_per_sample();
+    let size = width * format.channels;
+    let frames = block.len() / size;
+    let right = if format.channels > 1 { 1 } else { 0 };
+    let sample = |frame: usize, channel: usize| {
+        let at = frame * size + channel * width;
+        let v = format.value(&block[at..at + width]);
+        if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+    };
+    let (mut ll, mut rr, mut lr) = (0f64, 0f64, 0f64);
+    for frame in 0..frames {
+        let (l, r) = (sample(frame, 0) as f64, sample(frame, right) as f64);
+        ll += l * l;
+        rr += r * r;
+        lr += l * r;
+    }
+    let correlation = if ll > 0.0 && rr > 0.0 { (lr / (ll * rr).sqrt()) as f32 } else { 0.0 };
+    let points = POINTS.min(frames);
+    let image = (0..points).map(|i| (sample(i * frames / points, 0), sample(i * frames / points, right))).collect();
+    (correlation, image)
+}
+
 struct Options {
     fifo: String,
     format: Format,
@@ -251,8 +286,8 @@ fn options() -> Result<Options, String> {
 }
 
 /// Who is subscribed: when each asked last, and whether it wants the bands
-/// of the spectrum too.
-type Clients = Arc<Mutex<HashMap<SocketAddr, (Instant, bool)>>>;
+/// of the spectrum and the stereo image too.
+type Clients = Arc<Mutex<HashMap<SocketAddr, (Instant, bool, bool)>>>;
 
 /// Remembers who asks, on its own thread.
 fn listen(socket: UdpSocket, clients: Clients) {
@@ -260,8 +295,8 @@ fn listen(socket: UdpSocket, clients: Clients) {
     loop {
         match socket.recv_from(&mut buffer) {
             Ok((n, from)) if buffer[..n].starts_with(GREETING.as_bytes()) => {
-                let bands = buffer[..n].split(|b| b.is_ascii_whitespace()).any(|word| word == b"bands");
-                clients.lock().unwrap().insert(from, (Instant::now(), bands));
+                let asks = |what: &[u8]| buffer[..n].split(|b| b.is_ascii_whitespace()).any(|word| word == what);
+                clients.lock().unwrap().insert(from, (Instant::now(), asks(b"bands"), asks(b"scope")));
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -274,11 +309,18 @@ fn listen(socket: UdpSocket, clients: Clients) {
 }
 
 /// Sends the levels to every client that is still subscribed, and the bands
-/// of the spectrum (worked out only if somebody wants them) to those that
-/// asked for them.
-fn send(socket: &UdpSocket, clients: &Clients, sequence: u64, levels: &[(f32, f32)], bands: impl FnOnce() -> Vec<f32>) {
+/// of the spectrum and the stereo image (each worked out only if somebody
+/// wants it) to those that asked for them.
+fn send(
+    socket: &UdpSocket,
+    clients: &Clients,
+    sequence: u64,
+    levels: &[(f32, f32)],
+    bands: impl FnOnce() -> Vec<f32>,
+    scope: impl FnOnce() -> (f32, Vec<(f32, f32)>),
+) {
     let mut clients = clients.lock().unwrap();
-    clients.retain(|_, (seen, _)| seen.elapsed() < SUBSCRIPTION);
+    clients.retain(|_, (seen, ..)| seen.elapsed() < SUBSCRIPTION);
     if clients.is_empty() {
         return;
     }
@@ -289,12 +331,22 @@ fn send(socket: &UdpSocket, clients: &Clients, sequence: u64, levels: &[(f32, f3
     for client in clients.keys() {
         let _ = socket.send_to(message.as_bytes(), client);
     }
-    if clients.values().any(|(_, wants)| *wants) {
+    if clients.values().any(|(_, wants, _)| *wants) {
         let mut message = format!("mpdvu-bands 1 {sequence}");
         for level in bands() {
             message += &format!(" {level:.3}");
         }
-        for (client, _) in clients.iter().filter(|(_, (_, wants))| *wants) {
+        for (client, _) in clients.iter().filter(|(_, (_, wants, _))| *wants) {
+            let _ = socket.send_to(message.as_bytes(), client);
+        }
+    }
+    if clients.values().any(|(_, _, wants)| *wants) {
+        let (correlation, image) = scope();
+        let mut message = format!("mpdvu-scope 1 {sequence} {correlation:.3}");
+        for (left, right) in image {
+            message += &format!(" {left:.3} {right:.3}");
+        }
+        for (client, _) in clients.iter().filter(|(_, (_, _, wants))| *wants) {
             let _ = socket.send_to(message.as_bytes(), client);
         }
     }
@@ -348,7 +400,7 @@ fn main() -> ExitCode {
                 Ok(()) => {
                     sequence += 1;
                     spectrum.hear(&o.format, &block);
-                    send(&socket, &clients, sequence, &levels(&o.format, &block), || spectrum.bands());
+                    send(&socket, &clients, sequence, &levels(&o.format, &block), || spectrum.bands(), || scope(&o.format, &block));
                 }
                 // MPD closed it: paused, stopped or the output was disabled.
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
@@ -362,7 +414,7 @@ fn main() -> ExitCode {
         // The needles fall instead of freezing where they were.
         sequence += 1;
         spectrum = Spectrum::new(o.format.rate);
-        send(&socket, &clients, sequence, &silence, || vec![0.0; BANDS]);
+        send(&socket, &clients, sequence, &silence, || vec![0.0; BANDS], || (0.0, Vec::new()));
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -430,5 +482,30 @@ mod tests {
         }
         let l = levels(&format, &block);
         assert!((l[0].0 - 0.5).abs() < 0.001 && (l[0].1 - 0.5).abs() < 0.001, "{l:?}");
+    }
+
+    #[test]
+    fn the_stereo_image() {
+        let format = Format::parse("44100:16:2").unwrap();
+        let block = |right: fn(i16) -> i16| {
+            let mut block = Vec::new();
+            for i in 0..1764 {
+                let v = (20000.0 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44100.0).sin()) as i16;
+                block.extend_from_slice(&v.to_le_bytes());
+                block.extend_from_slice(&right(v).to_le_bytes());
+            }
+            block
+        };
+        let (same, image) = scope(&format, &block(|v| v));
+        assert!((same - 1.0).abs() < 1e-3, "{same}");
+        assert_eq!(image.len(), POINTS);
+        assert!(image.iter().all(|(l, r)| l == r));
+        let (opposite, _) = scope(&format, &block(|v| -v));
+        assert!((opposite + 1.0).abs() < 1e-3, "{opposite}");
+        let (silent, image) = scope(&format, &block(|_| 0));
+        assert_eq!(silent, 0.0);
+        assert!(image.iter().all(|(_, r)| *r == 0.0));
+        // A block shorter than a message of points: all of it.
+        assert_eq!(scope(&format, &[0u8; 40]).1.len(), 10);
     }
 }
