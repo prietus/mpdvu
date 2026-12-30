@@ -376,6 +376,7 @@ fn main() -> ExitCode {
     // As much audio as one message covers.
     let frame = o.format.bytes_per_sample() * o.format.channels;
     let mut block = vec![0u8; (o.format.rate / o.rate).max(1) as usize * frame];
+    let step = pace(block.len() / frame, o.format.rate);
     let silence = vec![(0.0, 0.0); o.format.channels];
     let mut spectrum = Spectrum::new(o.format.rate);
     let mut sequence = 0u64;
@@ -395,9 +396,15 @@ fn main() -> ExitCode {
             }
         };
         complained = false;
+        let mut due = Instant::now();
         loop {
             match fifo.read_exact(&mut block) {
                 Ok(()) => {
+                    // MPD writes a good deal of audio at once and then
+                    // nothing for a while: sent as they are read, the
+                    // messages would leave in bursts and a meter would jump.
+                    let now = Instant::now();
+                    std::thread::sleep(wait(&mut due, now, step));
                     sequence += 1;
                     spectrum.hear(&o.format, &block);
                     send(&socket, &clients, sequence, &levels(&o.format, &block), || spectrum.bands(), || scope(&o.format, &block));
@@ -419,9 +426,41 @@ fn main() -> ExitCode {
     }
 }
 
+/// The time between two messages that carry this much audio each. A little
+/// less than the audio lasts: a clock that ran behind the one of the audio
+/// would let the pipe fill up, and MPD empties a full pipe.
+fn pace(frames: usize, rate: u32) -> Duration {
+    Duration::from_secs_f64(frames as f64 / rate as f64 * 0.995)
+}
+
+/// How long to hold back a message that is ready `now`, so that they leave
+/// a `step` apart, and when the next one is `due`. One that is late (the
+/// audio it carries had not been written yet) leaves at once, and those
+/// after it are counted from there instead of hurrying to catch up.
+fn wait(due: &mut Instant, now: Instant, step: Duration) -> Duration {
+    let held = due.saturating_duration_since(now);
+    *due = now.max(*due) + step;
+    held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paced() {
+        let step = pace(1764, 44100);
+        assert!(step > Duration::from_millis(39) && step < Duration::from_millis(40));
+        // Five messages read at once leave a step apart.
+        let start = Instant::now();
+        let mut due = start;
+        let held: Vec<Duration> = (0..5).map(|_| wait(&mut due, start, step)).collect();
+        assert_eq!(held, (0..5).map(|n| step * n).collect::<Vec<_>>());
+        // One that is late leaves at once, and the next a step after it.
+        let late = start + Duration::from_secs(1);
+        assert_eq!(wait(&mut due, late, step), Duration::ZERO);
+        assert_eq!(wait(&mut due, late, step), step);
+    }
 
     #[test]
     fn formats() {
